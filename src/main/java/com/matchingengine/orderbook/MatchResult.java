@@ -10,20 +10,31 @@ import java.util.Objects;
 /**
  * Immutable outcome of submitting an order to an {@link OrderBook}.
  *
- * @param finalOrder         the incoming order after matching (resting, filled, or cancelled remainder)
- * @param trades             executed trades in chronological match order
- * @param updatedMakerOrders updated immutable snapshots of each resting order matched against
+ * @param finalOrder           the incoming order after matching (resting, filled, or cancelled remainder)
+ * @param trades               executed trades in chronological match order
+ * @param updatedMakerOrders   updated immutable snapshots of each resting order matched against
+ * @param cancelledMakerOrders resting orders cancelled due to self-trade prevention
  */
 public record MatchResult(
         Order finalOrder,
         List<Trade> trades,
-        List<Order> updatedMakerOrders
+        List<Order> updatedMakerOrders,
+        List<Order> cancelledMakerOrders
 ) {
+    /**
+     * Backwards-compatible constructor with no STP-cancelled maker orders.
+     */
+    public MatchResult(Order finalOrder, List<Trade> trades, List<Order> updatedMakerOrders) {
+        this(finalOrder, trades, updatedMakerOrders, List.of());
+    }
+
     public MatchResult {
         Objects.requireNonNull(finalOrder, "finalOrder must not be null");
         trades = List.copyOf(Objects.requireNonNull(trades, "trades must not be null"));
         updatedMakerOrders = List.copyOf(
                 Objects.requireNonNull(updatedMakerOrders, "updatedMakerOrders must not be null"));
+        cancelledMakerOrders = List.copyOf(
+                Objects.requireNonNull(cancelledMakerOrders, "cancelledMakerOrders must not be null"));
     }
 
     /**

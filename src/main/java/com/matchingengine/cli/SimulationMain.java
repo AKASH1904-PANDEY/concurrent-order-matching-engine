@@ -537,7 +537,7 @@ public final class SimulationMain {
         double entriesPerSec = result.ledgerEntries() / elapsedSeconds;
 
         System.out.println("=================================================================");
-        System.out.println("  Concurrent Order Matching & Ledger Engine — Benchmark Summary  ");
+        System.out.println("  Concurrent Order Matching & Ledger Engine - Benchmark Summary  ");
         System.out.println("=================================================================");
         System.out.printf("Config:   threads=%d | orders=%d | warmup=%d | accounts=%d | stripes=%d%n",
                 cfg.threads(), cfg.totalOrders(), cfg.warmupOrders(), cfg.accounts(), cfg.stripes());

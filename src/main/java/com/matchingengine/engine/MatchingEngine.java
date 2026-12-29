@@ -5,6 +5,8 @@ import com.matchingengine.model.LedgerEntry;
 import com.matchingengine.model.Order;
 import com.matchingengine.model.OrderSide;
 import com.matchingengine.model.OrderType;
+import com.matchingengine.model.SelfTradePreventionPolicy;
+import com.matchingengine.model.TimeInForce;
 import com.matchingengine.model.Trade;
 import com.matchingengine.orderbook.MatchResult;
 import com.matchingengine.orderbook.OrderBook;
@@ -41,6 +43,7 @@ public final class MatchingEngine implements AutoCloseable {
 
     private final DoubleEntryLedger ledger;
     private final String quoteCurrency;
+    private final SelfTradePreventionPolicy stpPolicy;
     private final ReentrantLock[] stripeLocks;
     private final int stripeMask;
     private final ExecutorService executor;
@@ -59,30 +62,46 @@ public final class MatchingEngine implements AutoCloseable {
 
     /**
      * Creates a matching engine using {@value #DEFAULT_QUOTE_CURRENCY},
-     * {@value #DEFAULT_STRIPE_COUNT} lock stripes, and a default worker pool.
+     * {@value #DEFAULT_STRIPE_COUNT} lock stripes, STP disabled, and a default worker pool.
      */
     public MatchingEngine(DoubleEntryLedger ledger) {
         this(
                 ledger,
                 DEFAULT_QUOTE_CURRENCY,
                 DEFAULT_STRIPE_COUNT,
-                Math.max(2, Runtime.getRuntime().availableProcessors())
+                Math.max(2, Runtime.getRuntime().availableProcessors()),
+                SelfTradePreventionPolicy.NONE
         );
     }
 
     /**
-     * Creates a matching engine with explicit quote currency, stripe count, and async worker threads.
-     *
-     * @param ledger        double-entry ledger receiving atomic trade settlements
-     * @param quoteCurrency quote/cash asset code (e.g., {@code "USD"})
-     * @param stripeCount   number of lock stripes (must be a positive power of two)
-     * @param workerThreads number of threads in the async execution pool (must be positive)
+     * Creates a matching engine with explicit quote currency, stripe count, and async worker threads
+     * (self-trade prevention disabled).
      */
     public MatchingEngine(
             DoubleEntryLedger ledger,
             String quoteCurrency,
             int stripeCount,
             int workerThreads
+    ) {
+        this(ledger, quoteCurrency, stripeCount, workerThreads, SelfTradePreventionPolicy.NONE);
+    }
+
+    /**
+     * Creates a matching engine with explicit quote currency, stripe count, worker threads, and STP policy.
+     *
+     * @param ledger        double-entry ledger receiving atomic trade settlements
+     * @param quoteCurrency quote/cash asset code (e.g., {@code "USD"})
+     * @param stripeCount   number of lock stripes (must be a positive power of two)
+     * @param workerThreads number of threads in the async execution pool (must be positive)
+     * @param stpPolicy     self-trade prevention policy applied to all order books
+     */
+    public MatchingEngine(
+            DoubleEntryLedger ledger,
+            String quoteCurrency,
+            int stripeCount,
+            int workerThreads,
+            SelfTradePreventionPolicy stpPolicy
     ) {
         this.ledger = Objects.requireNonNull(ledger, "ledger must not be null");
         if (quoteCurrency == null || quoteCurrency.isBlank()) {
@@ -96,6 +115,7 @@ public final class MatchingEngine implements AutoCloseable {
         }
 
         this.quoteCurrency = quoteCurrency;
+        this.stpPolicy = Objects.requireNonNull(stpPolicy, "stpPolicy must not be null");
         this.stripeLocks = new ReentrantLock[stripeCount];
         for (int i = 0; i < stripeCount; i++) {
             this.stripeLocks[i] = new ReentrantLock();
@@ -111,7 +131,7 @@ public final class MatchingEngine implements AutoCloseable {
     }
 
     /**
-     * Synchronously submits a {@link OrderType#LIMIT} order and settles any resulting trades.
+     * Synchronously submits a {@link OrderType#LIMIT} {@link TimeInForce#GTC} order.
      */
     public ExecutionReport submitLimitOrder(
             String accountId,
@@ -120,12 +140,26 @@ public final class MatchingEngine implements AutoCloseable {
             long priceTicks,
             long quantity
     ) {
-        validateSubmission(accountId, symbol, side, OrderType.LIMIT, priceTicks, quantity);
-        return submitInternal(accountId, symbol, side, OrderType.LIMIT, priceTicks, quantity);
+        return submitLimitOrder(accountId, symbol, side, priceTicks, quantity, TimeInForce.GTC);
     }
 
     /**
-     * Synchronously submits a {@link OrderType#MARKET} order and settles any resulting trades.
+     * Synchronously submits a {@link OrderType#LIMIT} order with an explicit {@link TimeInForce}.
+     */
+    public ExecutionReport submitLimitOrder(
+            String accountId,
+            String symbol,
+            OrderSide side,
+            long priceTicks,
+            long quantity,
+            TimeInForce timeInForce
+    ) {
+        validateSubmission(accountId, symbol, side, OrderType.LIMIT, priceTicks, quantity, timeInForce);
+        return submitInternal(accountId, symbol, side, OrderType.LIMIT, priceTicks, quantity, timeInForce);
+    }
+
+    /**
+     * Synchronously submits a {@link OrderType#MARKET} {@link TimeInForce#IOC} order.
      */
     public ExecutionReport submitMarketOrder(
             String accountId,
@@ -133,12 +167,25 @@ public final class MatchingEngine implements AutoCloseable {
             OrderSide side,
             long quantity
     ) {
-        validateSubmission(accountId, symbol, side, OrderType.MARKET, 0L, quantity);
-        return submitInternal(accountId, symbol, side, OrderType.MARKET, 0L, quantity);
+        return submitMarketOrder(accountId, symbol, side, quantity, TimeInForce.IOC);
     }
 
     /**
-     * Asynchronously submits a {@link OrderType#LIMIT} order on the engine's worker pool.
+     * Synchronously submits a {@link OrderType#MARKET} order with {@link TimeInForce#IOC} or {@link TimeInForce#FOK}.
+     */
+    public ExecutionReport submitMarketOrder(
+            String accountId,
+            String symbol,
+            OrderSide side,
+            long quantity,
+            TimeInForce timeInForce
+    ) {
+        validateSubmission(accountId, symbol, side, OrderType.MARKET, 0L, quantity, timeInForce);
+        return submitInternal(accountId, symbol, side, OrderType.MARKET, 0L, quantity, timeInForce);
+    }
+
+    /**
+     * Asynchronously submits a {@link OrderType#LIMIT} {@link TimeInForce#GTC} order on the worker pool.
      */
     public CompletableFuture<ExecutionReport> submitLimitOrderAsync(
             String accountId,
@@ -147,15 +194,15 @@ public final class MatchingEngine implements AutoCloseable {
             long priceTicks,
             long quantity
     ) {
-        validateSubmission(accountId, symbol, side, OrderType.LIMIT, priceTicks, quantity);
+        validateSubmission(accountId, symbol, side, OrderType.LIMIT, priceTicks, quantity, TimeInForce.GTC);
         return CompletableFuture.supplyAsync(
-                () -> submitInternal(accountId, symbol, side, OrderType.LIMIT, priceTicks, quantity),
+                () -> submitInternal(accountId, symbol, side, OrderType.LIMIT, priceTicks, quantity, TimeInForce.GTC),
                 executor
         );
     }
 
     /**
-     * Asynchronously submits a {@link OrderType#MARKET} order on the engine's worker pool.
+     * Asynchronously submits a {@link OrderType#MARKET} {@link TimeInForce#IOC} order on the worker pool.
      */
     public CompletableFuture<ExecutionReport> submitMarketOrderAsync(
             String accountId,
@@ -163,11 +210,50 @@ public final class MatchingEngine implements AutoCloseable {
             OrderSide side,
             long quantity
     ) {
-        validateSubmission(accountId, symbol, side, OrderType.MARKET, 0L, quantity);
+        validateSubmission(accountId, symbol, side, OrderType.MARKET, 0L, quantity, TimeInForce.IOC);
         return CompletableFuture.supplyAsync(
-                () -> submitInternal(accountId, symbol, side, OrderType.MARKET, 0L, quantity),
+                () -> submitInternal(accountId, symbol, side, OrderType.MARKET, 0L, quantity, TimeInForce.IOC),
                 executor
         );
+    }
+
+    /**
+     * Amends (cancel/replaces) a resting limit order. Size reductions at the same price
+     * retain FIFO priority; price changes or size increases lose priority and may cross.
+     *
+     * @return the execution report for the amended order, or {@link Optional#empty()} if not resting
+     */
+    public Optional<ExecutionReport> amendOrder(long orderId, long newPriceTicks, long newQuantity) {
+        if (newPriceTicks <= 0) {
+            throw new IllegalArgumentException("newPriceTicks must be positive: " + newPriceTicks);
+        }
+        if (newQuantity <= 0) {
+            throw new IllegalArgumentException("newQuantity must be positive: " + newQuantity);
+        }
+
+        long startNanos = System.nanoTime();
+        String symbol = orderSymbolIndex.get(orderId);
+        if (symbol == null) {
+            return Optional.empty();
+        }
+
+        ReentrantLock lock = stripeLock(symbol);
+        lock.lock();
+        try {
+            OrderBook book = orderBooks.get(symbol);
+            if (book == null) {
+                return Optional.empty();
+            }
+            long seq = sequenceNumber.getAndIncrement();
+            long timestampNanos = monotonicTimestampNanos();
+            Optional<MatchResult> maybeResult = book.amend(orderId, newPriceTicks, newQuantity, seq, timestampNanos);
+            if (maybeResult.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(settleAndRecord(symbol, maybeResult.get(), startNanos, false));
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -263,6 +349,13 @@ public final class MatchingEngine implements AutoCloseable {
     }
 
     /**
+     * Returns the configured self-trade prevention policy.
+     */
+    public SelfTradePreventionPolicy selfTradePreventionPolicy() {
+        return stpPolicy;
+    }
+
+    /**
      * Returns the configured number of symbol lock stripes.
      */
     public int stripeCount() {
@@ -284,7 +377,7 @@ public final class MatchingEngine implements AutoCloseable {
     }
 
     /**
-     * Returns the total number of resting orders cancelled.
+     * Returns the total number of resting orders cancelled (explicitly or via STP).
      */
     public long totalCancelledOrders() {
         return totalCancelledOrders.get();
@@ -312,7 +405,8 @@ public final class MatchingEngine implements AutoCloseable {
             OrderSide side,
             OrderType type,
             long priceTicks,
-            long quantity
+            long quantity,
+            TimeInForce timeInForce
     ) {
         long startNanos = System.nanoTime();
         long orderId = orderIdSequence.getAndIncrement();
@@ -324,46 +418,64 @@ public final class MatchingEngine implements AutoCloseable {
             long timestampNanos = monotonicTimestampNanos();
 
             Order order = type == OrderType.LIMIT
-                    ? Order.limit(orderId, accountId, symbol, side, priceTicks, quantity, seq, timestampNanos)
-                    : Order.market(orderId, accountId, symbol, side, quantity, seq, timestampNanos);
+                    ? Order.limit(orderId, accountId, symbol, side, priceTicks, quantity, seq, timestampNanos, timeInForce)
+                    : Order.market(orderId, accountId, symbol, side, quantity, seq, timestampNanos, timeInForce);
 
             OrderBook book = orderBooks.computeIfAbsent(
-                    symbol, s -> new OrderBook(s, tradeIdSequence::getAndIncrement));
+                    symbol, s -> new OrderBook(s, tradeIdSequence::getAndIncrement, stpPolicy));
 
             MatchResult matchResult = book.submit(order, timestampNanos);
-
-            List<LedgerEntry> ledgerEntries = new ArrayList<>(matchResult.trades().size() * 4);
-            for (Trade trade : matchResult.trades()) {
-                ledgerEntries.addAll(ledger.settleTrade(trade, quoteCurrency));
-            }
-
-            for (Order updatedMaker : matchResult.updatedMakerOrders()) {
-                orderHistory.put(updatedMaker.orderId(), updatedMaker);
-                if (updatedMaker.isFilled()) {
-                    orderSymbolIndex.remove(updatedMaker.orderId());
-                }
-            }
-
-            Order finalOrder = matchResult.finalOrder();
-            orderHistory.put(finalOrder.orderId(), finalOrder);
-            if (matchResult.isRestingOnBook()) {
-                orderSymbolIndex.put(finalOrder.orderId(), symbol);
-            }
-
-            totalOrdersProcessed.incrementAndGet();
-            totalTradesExecuted.addAndGet(matchResult.trades().size());
-
-            long latencyNanos = Math.max(0L, System.nanoTime() - startNanos);
-            return new ExecutionReport(
-                    finalOrder,
-                    matchResult.trades(),
-                    ledgerEntries,
-                    matchResult.updatedMakerOrders(),
-                    latencyNanos
-            );
+            return settleAndRecord(symbol, matchResult, startNanos, true);
         } finally {
             lock.unlock();
         }
+    }
+
+    private ExecutionReport settleAndRecord(
+            String symbol,
+            MatchResult matchResult,
+            long startNanos,
+            boolean isNewOrder
+    ) {
+        List<LedgerEntry> ledgerEntries = new ArrayList<>(matchResult.trades().size() * 4);
+        for (Trade trade : matchResult.trades()) {
+            ledgerEntries.addAll(ledger.settleTrade(trade, quoteCurrency));
+        }
+
+        for (Order updatedMaker : matchResult.updatedMakerOrders()) {
+            orderHistory.put(updatedMaker.orderId(), updatedMaker);
+            if (updatedMaker.isFilled()) {
+                orderSymbolIndex.remove(updatedMaker.orderId());
+            }
+        }
+
+        for (Order cancelledMaker : matchResult.cancelledMakerOrders()) {
+            orderHistory.put(cancelledMaker.orderId(), cancelledMaker);
+            orderSymbolIndex.remove(cancelledMaker.orderId());
+            totalCancelledOrders.incrementAndGet();
+        }
+
+        Order finalOrder = matchResult.finalOrder();
+        orderHistory.put(finalOrder.orderId(), finalOrder);
+        if (matchResult.isRestingOnBook()) {
+            orderSymbolIndex.put(finalOrder.orderId(), symbol);
+        } else {
+            orderSymbolIndex.remove(finalOrder.orderId());
+        }
+
+        if (isNewOrder) {
+            totalOrdersProcessed.incrementAndGet();
+        }
+        totalTradesExecuted.addAndGet(matchResult.trades().size());
+
+        long latencyNanos = Math.max(0L, System.nanoTime() - startNanos);
+        return new ExecutionReport(
+                finalOrder,
+                matchResult.trades(),
+                ledgerEntries,
+                matchResult.updatedMakerOrders(),
+                latencyNanos
+        );
     }
 
     private void validateSubmission(
@@ -372,7 +484,8 @@ public final class MatchingEngine implements AutoCloseable {
             OrderSide side,
             OrderType type,
             long priceTicks,
-            long quantity
+            long quantity,
+            TimeInForce timeInForce
     ) {
         if (accountId == null || accountId.isBlank()) {
             throw new IllegalArgumentException("accountId must not be null or blank");
@@ -384,8 +497,12 @@ public final class MatchingEngine implements AutoCloseable {
             throw new IllegalArgumentException("symbol must differ from quoteCurrency: " + symbol);
         }
         Objects.requireNonNull(side, "side must not be null");
+        Objects.requireNonNull(timeInForce, "timeInForce must not be null");
         if (type == OrderType.LIMIT && priceTicks <= 0) {
             throw new IllegalArgumentException("LIMIT order priceTicks must be positive: " + priceTicks);
+        }
+        if (type == OrderType.MARKET && timeInForce == TimeInForce.GTC) {
+            throw new IllegalArgumentException("MARKET order cannot use GTC timeInForce; use IOC or FOK");
         }
         if (quantity <= 0) {
             throw new IllegalArgumentException("quantity must be positive: " + quantity);

@@ -1,10 +1,13 @@
 # Concurrent Order Matching & Ledger Engine
 
+[![CI](https://github.com/AKASH1904-PANDEY/concurrent-order-matching-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/AKASH1904-PANDEY/concurrent-order-matching-engine/actions/workflows/ci.yml)
+
 A low-latency, pure **Java 17** limit order book, concurrent multi-symbol matching engine, and append-only double-entry ledger with deterministic replay — built with zero heavy frameworks (no Spring Boot).
 
 ## Key Engineering Highlights
 
 - **Strict Price-Time Priority (FIFO):** Per-symbol `OrderBook` orders bids descending (`TreeMap` reversed) and asks ascending (`TreeMap`). Each price level uses a `LinkedHashMap<Long, Order>` + maintained `totalQuantity` for **O(1) cancellation**, **O(1) depth tracking**, and **in-place head updates on partial fills without losing FIFO priority**.
+- **Exchange Execution Controls:** Supports `TimeInForce` (`GTC`, `IOC`, and atomic all-or-nothing `FOK`), configurable `SelfTradePreventionPolicy` (`NONE`, `CANCEL_RESTING`, `CANCEL_INCOMING`, `CANCEL_BOTH`), and cancel/replace `amendOrder(...)` (size reductions keep FIFO priority; price changes or size increases lose priority and may cross).
 - **Zero Floating-Point Arithmetic:** All prices, quantities, notional values, and balances use integer `long` minor units/ticks with overflow-safe `Math.multiplyExact`, `Math.addExact`, and `Math.negateExact`.
 - **Deadlock-Free Concurrency:** `MatchingEngine` uses power-of-two striped `ReentrantLock[]` keyed by instrument symbol (default 64 stripes), `ConcurrentHashMap` registries, `AtomicLong` ID/metric counters, and a daemon-threaded `ExecutorService`. Lock acquisition follows a strict DAG (`StripeLock -> LedgerLock`), making deadlocks impossible.
 - **Balanced Double-Entry Ledger:** Every deposit debits `SYSTEM_TREASURY` and credits the target account; every matched trade atomically posts 4 balanced legs (buyer cash debit, seller cash credit, seller asset debit, buyer asset credit). Global signed sums equal `0` for every asset under concurrency.
@@ -51,37 +54,40 @@ This ensures high parallelism across symbols while preserving single-symbol FIFO
 ## Project Structure
 
 ```text
+.github/workflows/ci.yml                # GitHub Actions CI (JDK 17 on Ubuntu & Windows)
 src/
 ├── main/
 │   ├── java/com/matchingengine/
 │   │   ├── model/
-│   │   │   ├── Order.java              # Immutable order record & state transitions
-│   │   │   ├── OrderSide.java          # BUY / SELL enum
-│   │   │   ├── OrderType.java          # LIMIT / MARKET enum
-│   │   │   ├── OrderStatus.java        # NEW, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED
-│   │   │   ├── Trade.java              # Immutable matched trade + overflow-safe notionalTicks()
-│   │   │   └── LedgerEntry.java        # Immutable DEBIT / CREDIT posting leg
+│   │   │   ├── Order.java                      # Immutable order record & state transitions
+│   │   │   ├── OrderSide.java                  # BUY / SELL enum
+│   │   │   ├── OrderType.java                  # LIMIT / MARKET enum
+│   │   │   ├── OrderStatus.java                # NEW, PARTIALLY_FILLED, FILLED, CANCELLED, REJECTED
+│   │   │   ├── TimeInForce.java                # GTC, IOC, FOK enum
+│   │   │   ├── SelfTradePreventionPolicy.java  # NONE, CANCEL_RESTING, CANCEL_INCOMING, CANCEL_BOTH
+│   │   │   ├── Trade.java                      # Immutable matched trade + overflow-safe notionalTicks()
+│   │   │   └── LedgerEntry.java                # Immutable DEBIT / CREDIT posting leg
 │   │   ├── orderbook/
-│   │   │   ├── OrderBook.java          # Price-time priority book, O(1) cancel, L2 snapshots
-│   │   │   ├── MatchResult.java        # Immutable submission outcome
-│   │   │   └── OrderBookSnapshot.java  # Immutable L2 depth snapshot
+│   │   │   ├── OrderBook.java                  # Price-time priority book, STP, TIF, amend, snapshots
+│   │   │   ├── MatchResult.java                # Immutable submission outcome
+│   │   │   └── OrderBookSnapshot.java          # Immutable L2 depth snapshot
 │   │   ├── ledger/
-│   │   │   ├── DoubleEntryLedger.java  # Thread-safe ledger, journal persistence, replay
+│   │   │   ├── DoubleEntryLedger.java          # Thread-safe ledger, journal persistence, replay
 │   │   │   └── LedgerInvariantReport.java
 │   │   ├── engine/
-│   │   │   ├── MatchingEngine.java     # Striped-lock concurrent engine + async ExecutorService
-│   │   │   └── ExecutionReport.java    # Order result, trades, postings, latencyNanos
+│   │   │   ├── MatchingEngine.java             # Striped-lock concurrent engine + async ExecutorService
+│   │   │   └── ExecutionReport.java            # Order result, trades, postings, latencyNanos
 │   │   └── cli/
-│   │       └── SimulationMain.java     # Interactive CLI & benchmark harness
+│   │       └── SimulationMain.java             # Interactive CLI & benchmark harness
 │   └── resources/
-│       └── logback.xml                 # Lightweight console logging
+│       └── logback.xml                         # Lightweight console logging
 └── test/
     └── java/com/matchingengine/
-        ├── model/                      # OrderTest, TradeTest, LedgerEntryTest
-        ├── orderbook/                  # OrderBookTest
-        ├── ledger/                     # DoubleEntryLedgerTest (unit, replay, concurrency)
-        ├── engine/                     # MatchingEngineConcurrencyTest (stress, cancel races)
-        └── cli/                        # SimulationMainTest
+        ├── model/                              # OrderTest, TradeTest, LedgerEntryTest
+        ├── orderbook/                          # OrderBookTest, OrderBookAdvancedTest
+        ├── ledger/                             # DoubleEntryLedgerTest (unit, replay, concurrency)
+        ├── engine/                             # MatchingEngineConcurrencyTest, MatchingEngineAdvancedTest
+        └── cli/                                # SimulationMainTest
 ```
 
 ## Tech Stack
@@ -174,5 +180,4 @@ Final Top-of-Book Snapshots (up to 5 levels/side):
 ## Design Notes & Possible Extensions
 
 - **Pre-trade risk checks:** Accounts may hold signed balances in `DoubleEntryLedger` so concurrent matching and settlement always prove exact conservation of funds; buying-power reservation and short-sale limits belong in an upstream risk gateway.
-- **Further latency optimizations:** Replace lock-based contention with single-writer ring-buffer sharding (e.g., LMAX Disruptor pattern), primitive-keyed collections to reduce boxing, and an async binary WAL with batched `fsync` for durable microsecond settlement.
-- **Self-trade prevention (STP):** Add optional per-account STP policies (cancel-resting / cancel-incoming / cancel-both) inside `OrderBook`.
+- **Further latency optimizations:** Replace lock-based contention with single-writer ring-buffer sharding (e.g., LMAX Disruptor pattern), primitive-keyed collections to reduce boxing, JMH microbenchmarks, and an async binary WAL with batched `fsync` for durable microsecond settlement.

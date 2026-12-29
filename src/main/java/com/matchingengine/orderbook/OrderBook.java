@@ -4,6 +4,8 @@ import com.matchingengine.model.Order;
 import com.matchingengine.model.OrderSide;
 import com.matchingengine.model.OrderStatus;
 import com.matchingengine.model.OrderType;
+import com.matchingengine.model.SelfTradePreventionPolicy;
+import com.matchingengine.model.TimeInForce;
 import com.matchingengine.model.Trade;
 import com.matchingengine.orderbook.OrderBookSnapshot.PriceLevelSnapshot;
 
@@ -25,7 +27,11 @@ import java.util.function.LongSupplier;
  *
  * <p>Bids are ordered descending by price and asks are ordered ascending by price.
  * Each price level maintains a FIFO queue backed by a {@link LinkedHashMap}, enabling
- * O(1) order cancellation and in-place partial-fill updates without losing queue priority.
+ * O(1) order cancellation, in-place partial-fill updates, and priority-preserving
+ * size-reduction amends without losing queue position.
+ *
+ * <p>Supports {@link TimeInForce#GTC}, {@link TimeInForce#IOC}, and {@link TimeInForce#FOK},
+ * as well as configurable {@link SelfTradePreventionPolicy} strategies.
  *
  * <p><strong>Concurrency note:</strong> {@code OrderBook} is intentionally lock-free and
  * not thread-safe so the matching hot path incurs zero internal synchronization overhead.
@@ -36,27 +42,36 @@ public final class OrderBook {
 
     private final String symbol;
     private final LongSupplier tradeIdGenerator;
+    private final SelfTradePreventionPolicy stpPolicy;
     private final NavigableMap<Long, PriceLevel> bids = new TreeMap<>(Comparator.reverseOrder());
     private final NavigableMap<Long, PriceLevel> asks = new TreeMap<>();
     private final Map<Long, OrderLocation> orderIndex = new HashMap<>();
 
     /**
-     * Creates an order book for {@code symbol} with a local sequential trade ID generator.
+     * Creates an order book for {@code symbol} with a local trade ID sequence and STP disabled.
      */
     public OrderBook(String symbol) {
-        this(symbol, new LocalSequence());
+        this(symbol, new LocalSequence(), SelfTradePreventionPolicy.NONE);
     }
 
     /**
      * Creates an order book for {@code symbol} using an externally supplied trade ID generator
-     * (for globally unique trade IDs across multiple concurrent books).
+     * and {@link SelfTradePreventionPolicy#NONE}.
      */
     public OrderBook(String symbol, LongSupplier tradeIdGenerator) {
+        this(symbol, tradeIdGenerator, SelfTradePreventionPolicy.NONE);
+    }
+
+    /**
+     * Creates an order book for {@code symbol} with an explicit trade ID generator and STP policy.
+     */
+    public OrderBook(String symbol, LongSupplier tradeIdGenerator, SelfTradePreventionPolicy stpPolicy) {
         if (symbol == null || symbol.isBlank()) {
             throw new IllegalArgumentException("symbol must not be null or blank");
         }
         this.symbol = symbol;
         this.tradeIdGenerator = Objects.requireNonNull(tradeIdGenerator, "tradeIdGenerator must not be null");
+        this.stpPolicy = Objects.requireNonNull(stpPolicy, "stpPolicy must not be null");
     }
 
     /**
@@ -64,6 +79,13 @@ public final class OrderBook {
      */
     public String symbol() {
         return symbol;
+    }
+
+    /**
+     * Returns the configured self-trade prevention policy.
+     */
+    public SelfTradePreventionPolicy selfTradePreventionPolicy() {
+        return stpPolicy;
     }
 
     /**
@@ -77,9 +99,11 @@ public final class OrderBook {
     /**
      * Matches an incoming order against the opposing side under strict price-time priority.
      *
-     * <p>Executions occur at the resting (maker) order's price. Any unfilled remainder of a
-     * {@link OrderType#LIMIT} order rests on the book; any unfilled remainder of a
-     * {@link OrderType#MARKET} order is cancelled immediately.
+     * <p>Executions occur at the resting (maker) order's price. Unfilled remainders of
+     * {@link OrderType#LIMIT} {@link TimeInForce#GTC} orders rest on the book; unfilled
+     * remainders of {@link OrderType#MARKET} and {@link TimeInForce#IOC} orders are cancelled.
+     * {@link TimeInForce#FOK} orders either fill completely or cancel atomically without
+     * mutating the book.
      */
     public MatchResult submit(Order order, long executionTimestampNanos) {
         validateIncoming(order);
@@ -88,11 +112,16 @@ public final class OrderBook {
                     "executionTimestampNanos must be non-negative: " + executionTimestampNanos);
         }
 
+        NavigableMap<Long, PriceLevel> oppositeBook = sideBook(order.side().opposite());
+
+        if (order.timeInForce() == TimeInForce.FOK && !canFillCompletely(order, oppositeBook)) {
+            return new MatchResult(order.withCancelled(), List.of(), List.of(), List.of());
+        }
+
         Order working = order;
         List<Trade> trades = new ArrayList<>();
         List<Order> makerUpdates = new ArrayList<>();
-
-        NavigableMap<Long, PriceLevel> oppositeBook = sideBook(working.side().opposite());
+        List<Order> cancelledMakers = new ArrayList<>();
 
         while (working.isActive() && !oppositeBook.isEmpty()) {
             Map.Entry<Long, PriceLevel> bestEntry = oppositeBook.firstEntry();
@@ -104,6 +133,17 @@ public final class OrderBook {
             PriceLevel level = bestEntry.getValue();
             while (working.isActive() && !level.isEmpty()) {
                 Order maker = level.peekFirst();
+
+                if (isSelfTrade(working, maker)) {
+                    boolean stopMatching = applySelfTradePrevention(
+                            working, maker, level, cancelledMakers);
+                    if (stopMatching) {
+                        working = working.withCancelled();
+                        break;
+                    }
+                    continue;
+                }
+
                 long fillQuantity = Math.min(working.remainingQuantity(), maker.remainingQuantity());
 
                 Order updatedMaker = maker.withFill(fillQuantity);
@@ -114,7 +154,7 @@ public final class OrderBook {
                     orderIndex.remove(maker.orderId());
                 } else {
                     // Preserves the maker's FIFO position at the head of the price level.
-                    level.replaceFirst(maker, updatedMaker);
+                    level.replaceInPlace(maker, updatedMaker);
                 }
 
                 trades.add(createTrade(working, maker, bestPrice, fillQuantity, executionTimestampNanos));
@@ -127,14 +167,84 @@ public final class OrderBook {
         }
 
         if (working.isActive()) {
-            if (working.type() == OrderType.LIMIT) {
+            if (working.type() == OrderType.LIMIT && working.timeInForce() == TimeInForce.GTC) {
                 restOnBook(working);
             } else {
                 working = working.withCancelled();
             }
         }
 
-        return new MatchResult(working, trades, makerUpdates);
+        return new MatchResult(working, trades, makerUpdates, cancelledMakers);
+    }
+
+    /**
+     * Cancels/replaces a resting limit order.
+     *
+     * <p>Reducing the remaining quantity at the same price updates the order in place and
+     * preserves its FIFO queue priority. Changing the price or increasing the remaining
+     * quantity cancels the resting order and resubmits it with {@code newSequenceNumber}
+     * (losing queue priority and crossing immediately if priced through).
+     *
+     * @param newQuantity desired new remaining working quantity (must be positive)
+     * @return the resulting {@link MatchResult}, or {@link Optional#empty()} if not resting
+     */
+    public Optional<MatchResult> amend(
+            long orderId,
+            long newPriceTicks,
+            long newQuantity,
+            long newSequenceNumber,
+            long timestampNanos
+    ) {
+        if (newPriceTicks <= 0) {
+            throw new IllegalArgumentException("newPriceTicks must be positive: " + newPriceTicks);
+        }
+        if (newQuantity <= 0) {
+            throw new IllegalArgumentException("newQuantity must be positive: " + newQuantity);
+        }
+        if (newSequenceNumber < 0) {
+            throw new IllegalArgumentException("newSequenceNumber must be non-negative: " + newSequenceNumber);
+        }
+        if (timestampNanos < 0) {
+            throw new IllegalArgumentException("timestampNanos must be non-negative: " + timestampNanos);
+        }
+
+        OrderLocation location = orderIndex.get(orderId);
+        if (location == null) {
+            return Optional.empty();
+        }
+
+        NavigableMap<Long, PriceLevel> book = sideBook(location.side());
+        PriceLevel level = book.get(location.priceTicks());
+        Order existing = level.get(orderId);
+
+        if (newPriceTicks == existing.priceTicks() && newQuantity <= existing.remainingQuantity()) {
+            if (newQuantity == existing.remainingQuantity()) {
+                return Optional.of(new MatchResult(existing, List.of(), List.of(), List.of()));
+            }
+            Order amended = existing.withReducedRemainingQuantity(newQuantity);
+            level.replaceInPlace(existing, amended);
+            return Optional.of(new MatchResult(amended, List.of(), List.of(), List.of()));
+        }
+
+        // Price change or size increase loses queue priority: cancel and resubmit.
+        orderIndex.remove(orderId);
+        level.remove(orderId);
+        if (level.isEmpty()) {
+            book.remove(location.priceTicks());
+        }
+
+        Order replacement = Order.limit(
+                existing.orderId(),
+                existing.accountId(),
+                existing.symbol(),
+                existing.side(),
+                newPriceTicks,
+                newQuantity,
+                newSequenceNumber,
+                timestampNanos,
+                existing.timeInForce()
+        );
+        return Optional.of(submit(replacement, timestampNanos));
     }
 
     /**
@@ -260,6 +370,67 @@ public final class OrderBook {
                 : restingPriceTicks >= taker.priceTicks();
     }
 
+    private boolean isSelfTrade(Order taker, Order maker) {
+        return stpPolicy != SelfTradePreventionPolicy.NONE
+                && taker.accountId().equals(maker.accountId());
+    }
+
+    /**
+     * Applies {@link #stpPolicy} and returns {@code true} if incoming matching must stop.
+     */
+    private boolean applySelfTradePrevention(
+            Order taker,
+            Order maker,
+            PriceLevel level,
+            List<Order> cancelledMakers
+    ) {
+        return switch (stpPolicy) {
+            case NONE -> false;
+            case CANCEL_RESTING -> {
+                level.removeFirst();
+                orderIndex.remove(maker.orderId());
+                cancelledMakers.add(maker.withCancelled());
+                yield false;
+            }
+            case CANCEL_INCOMING -> true;
+            case CANCEL_BOTH -> {
+                level.removeFirst();
+                orderIndex.remove(maker.orderId());
+                cancelledMakers.add(maker.withCancelled());
+                yield true;
+            }
+        };
+    }
+
+    /**
+     * Performs a read-only liquidity check for {@link TimeInForce#FOK} orders without mutating the book.
+     */
+    private boolean canFillCompletely(Order taker, NavigableMap<Long, PriceLevel> oppositeBook) {
+        long required = taker.remainingQuantity();
+        long available = 0L;
+
+        for (Map.Entry<Long, PriceLevel> entry : oppositeBook.entrySet()) {
+            if (!canMatch(taker, entry.getKey())) {
+                break;
+            }
+            for (Order maker : entry.getValue().orders.values()) {
+                if (isSelfTrade(taker, maker)) {
+                    if (stpPolicy == SelfTradePreventionPolicy.CANCEL_INCOMING
+                            || stpPolicy == SelfTradePreventionPolicy.CANCEL_BOTH) {
+                        return false;
+                    }
+                    // CANCEL_RESTING skips the resting self-order without filling it.
+                    continue;
+                }
+                available += maker.remainingQuantity();
+                if (available >= required) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private void restOnBook(Order order) {
         NavigableMap<Long, PriceLevel> book = sideBook(order.side());
         PriceLevel level = book.computeIfAbsent(order.priceTicks(), ignored -> new PriceLevel());
@@ -339,9 +510,9 @@ public final class OrderBook {
             return orders.entrySet().iterator().next().getValue();
         }
 
-        void replaceFirst(Order previous, Order updated) {
-            long filled = previous.remainingQuantity() - updated.remainingQuantity();
-            totalQuantity -= filled;
+        void replaceInPlace(Order previous, Order updated) {
+            long delta = previous.remainingQuantity() - updated.remainingQuantity();
+            totalQuantity -= delta;
             // LinkedHashMap.put on an existing key updates the value without altering FIFO order.
             orders.put(previous.orderId(), updated);
         }
